@@ -69,7 +69,13 @@ def segmented_fit(
     return float(best[1]), fitted, scan
 
 
-def descriptor(frame: pd.DataFrame):
+def descriptor(frame: pd.DataFrame, window_bounds: tuple[float, float] = (0.20, 0.80)):
+    """Extract (u*, D_early, Delta_P_RA) for an AE event sequence.
+
+    Specimen-level extraction bounds the ±0.15 flanking windows to [0.0, 1.0] so extreme
+    transition points (0.15 <= u* <= 0.85) retain non-empty windows; the default (0.20, 0.80)
+    reproduces the central-range representative trajectory in Fig. 2f,j.
+    """
     frame = frame.sort_values('time_s', kind='mergesort').reset_index(drop=True)
     energy = frame['energy'].to_numpy(float)
     amplitude = frame['amplitude_dB'].to_numpy(float)
@@ -79,8 +85,9 @@ def descriptor(frame: pd.DataFrame):
     point = segmented_fit(energy)[0]
     d_early = float(cumulative[np.searchsorted(u, 0.2, side='right') - 1])
     ra = rise_time / np.power(10.0, (amplitude - 40.0) / 20.0)
-    pre = ra[(u >= max(0.2, point - 0.15)) & (u < point)]
-    post = ra[(u >= point) & (u <= min(0.8, point + 0.15))]
+    lo, hi = window_bounds
+    pre = ra[(u >= max(lo, point - 0.15)) & (u < point)]
+    post = ra[(u >= point) & (u <= min(hi, point + 0.15))]
     statistic = stats.mannwhitneyu(post, pre, alternative='two-sided').statistic
     delta = float(2.0 * statistic / (pre.size * post.size) - 1.0)
     return point, d_early, delta, pre, post
