@@ -1,29 +1,38 @@
-"""Event-level AE filtering, trajectory-descriptor and quality calculations.
-
-The module retains the event-level filtering, change-point, descriptor,
-amplitude-completeness and filter-quality calculations used for the manuscript.
-Run it as a script to export one panel table at a time.
-"""
+"""AE event filtering, amplitude b-value analysis, and damage-trajectory descriptor extraction (Fig. 2 and Supplementary Figs. 3, 5)."""
 
 from __future__ import annotations
 import argparse
 from pathlib import Path
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = REPOSITORY_ROOT / 'data' / 'Supplementary_Data.xlsx'
 import numpy as np
 import pandas as pd
 from scipy import stats
-STATE_SHEETS = {'RAW': 'AE_Raw', '84.80%': 'AE_Filter_84.8pct', '91.15%': 'AE_Filter_91.2pct', '97.73%': 'AE_Filter_97.7pct'}
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DATA = (
+    REPOSITORY_ROOT / 'Data' / 'Supplementary_Data.xlsx'
+    if (REPOSITORY_ROOT / 'Data' / 'Supplementary_Data.xlsx').exists()
+    else REPOSITORY_ROOT / 'data' / 'Supplementary_Data.xlsx'
+)
+
+STATE_SHEETS = {
+    'RAW': 'AE_Raw',
+    '84.80%': 'AE_Filter_84.8pct',
+    '91.15%': 'AE_Filter_91.2pct',
+    '97.73%': 'AE_Filter_97.7pct',
+}
 STATE_ORDER = tuple(STATE_SHEETS)
 
-def normalized_order(n):
+
+def normalized_order(n: int) -> np.ndarray:
     return np.zeros(n, dtype=float) if n <= 1 else np.arange(n, dtype=float) / (n - 1)
 
-def load_states(data_path):
+
+def load_states(data_path: Path) -> dict[str, pd.DataFrame]:
     return {name: pd.read_excel(data_path, sheet_name=sheet) for name, sheet in STATE_SHEETS.items()}
 
-def segmented_fit(energy):
+
+def segmented_fit(energy: np.ndarray):
     energy = np.asarray(energy, dtype=float)
     u_full = normalized_order(energy.size)
     cumulative = np.cumsum(energy) / energy.sum()
@@ -47,9 +56,10 @@ def segmented_fit(energy):
     scan['Delta_BIC'] = scan['BIC'] - scan['BIC'].min()
     scan['log10_1_plus_Delta_BIC'] = np.log10(1.0 + scan['Delta_BIC'])
     fitted = np.column_stack((np.ones_like(u_full), u_full, np.maximum(0.0, u_full - best[1]))) @ best[2]
-    return (float(best[1]), fitted, scan)
+    return float(best[1]), fitted, scan
 
-def descriptor(frame):
+
+def descriptor(frame: pd.DataFrame):
     frame = frame.sort_values('time_s', kind='mergesort').reset_index(drop=True)
     energy = frame['energy'].to_numpy(float)
     amplitude = frame['amplitude_dB'].to_numpy(float)
@@ -63,9 +73,10 @@ def descriptor(frame):
     post = ra[(u >= point) & (u <= min(0.8, point + 0.15))]
     statistic = stats.mannwhitneyu(post, pre, alternative='two-sided').statistic
     delta = float(2.0 * statistic / (pre.size * post.size) - 1.0)
-    return (point, d_early, delta, pre, post)
+    return point, d_early, delta, pre, post
 
-def geometric_amplitude_fit(amplitude, completeness):
+
+def geometric_amplitude_fit(amplitude: np.ndarray, completeness: float):
     values = np.asarray(amplitude, dtype=float)
     values = values[np.isfinite(values) & (values >= completeness)]
     gaps = values - completeness
@@ -74,7 +85,7 @@ def geometric_amplitude_fit(amplitude, completeness):
         raise ValueError('Geometric amplitude fitting requires integer dB excesses.')
     gaps = rounded.astype(int)
     if gaps.size < 3 or np.mean(gaps) <= 0.0:
-        return (np.nan, np.nan, np.nan, int(gaps.size))
+        return np.nan, np.nan, np.nan, int(gaps.size)
     mean_gap = float(np.mean(gaps))
     q_value = mean_gap / (1.0 + mean_gap)
     b_value = float(-20.0 * np.log10(q_value))
@@ -82,12 +93,13 @@ def geometric_amplitude_fit(amplitude, completeness):
     survival = np.cumsum(counts[::-1])[::-1].astype(float) / gaps.size
     model = np.power(q_value, unique)
     distance = float(np.max(np.abs(survival - model)))
-    return (q_value, b_value, distance, int(gaps.size))
+    return q_value, b_value, distance, int(gaps.size)
 
-def geometric_bootstrap_gof(amplitude, completeness, rng, n_bootstrap=2000):
+
+def geometric_bootstrap_gof(amplitude: np.ndarray, completeness: float, rng, n_bootstrap: int = 2000):
     q_value, b_value, observed_distance, count = geometric_amplitude_fit(amplitude, completeness)
     if not np.isfinite(q_value):
-        return (q_value, b_value, observed_distance, count, np.nan)
+        return q_value, b_value, observed_distance, count, np.nan
     simulated = rng.geometric(1.0 - q_value, size=(n_bootstrap, count)) - 1
     simulated_mean = np.mean(simulated, axis=1)
     simulated_q = simulated_mean / (1.0 + simulated_mean)
@@ -97,23 +109,14 @@ def geometric_bootstrap_gof(amplitude, completeness, rng, n_bootstrap=2000):
     distance = np.abs(empirical - np.power(simulated_q[:, None], ordered))
     bootstrap_distance = np.max(np.where(first, distance, -np.inf), axis=1)
     probability = float(np.mean(bootstrap_distance >= observed_distance))
-    return (q_value, b_value, observed_distance, count, probability)
+    return q_value, b_value, observed_distance, count, probability
 
-def quality_gate(frame):
-    return (frame['amplitude_dB'].to_numpy(float) >= 50.0) & (frame['energy'].to_numpy(float) >= 5.0) & (frame['rise_time'].to_numpy(float) >= 40.0)
 
-def descriptor_samples(frame, seed, n_subsamples=60):
-    rng = np.random.default_rng(seed)
-    size = max(200, int(round(0.8 * len(frame))))
-    values = []
-    for _ in range(n_subsamples):
-        index = np.sort(rng.choice(len(frame), size=size, replace=False))
-        values.append(descriptor(frame.iloc[index])[:3])
-    return np.asarray(values, dtype=float)
-
-def stability(samples):
-    penalty = float(np.mean(np.std(samples, axis=0, ddof=0) / np.array([0.08, 0.06, 0.1])))
+def stability(samples: np.ndarray, multiplier: float = 1.0) -> float:
+    scales = np.array([0.08, 0.06, 0.10]) * float(multiplier)
+    penalty = float(np.mean(np.std(samples, axis=0, ddof=0) / scales))
     return float(np.clip(np.exp(-penalty), 0.0, 1.0))
+
 
 def panel_2e(states):
     columns = {}
@@ -142,12 +145,14 @@ def panel_2e(states):
     length = max(map(len, columns.values()))
     return pd.DataFrame({key: pd.Series(value, index=range(len(value))).reindex(range(length)) for key, value in columns.items()})
 
+
 def panel_2f(states):
     point, _, delta, pre, post = descriptor(states['91.15%'])
     length = max(len(pre), len(post))
     result = pd.DataFrame({'Pre_RA': pd.Series(pre), 'Post_RA': pd.Series(post)}).reindex(range(length))
     result.loc[0, ['change_point_u', 'Delta_P_RA', 'P_post_gt_pre', 'n_pre', 'n_post']] = [point, delta, (delta + 1.0) / 2.0, len(pre), len(post)]
     return result
+
 
 def panel_2g(states):
     rows = []
@@ -156,8 +161,9 @@ def panel_2g(states):
         values = values[np.isfinite(values) & (values >= 50.0)]
         unique, counts = np.unique(values, return_counts=True)
         survival = np.cumsum(counts[::-1])[::-1]
-        rows.extend(({'Filter_state': label, 'Amplitude_dB': x, 'log10_N_ge_A': np.log10(y)} for x, y in zip(unique, survival)))
+        rows.extend({'Filter_state': label, 'Amplitude_dB': x, 'log10_N_ge_A': np.log10(y)} for x, y in zip(unique, survival))
     return pd.DataFrame(rows)
+
 
 def panel_2h(states):
     thresholds = np.arange(45.0, 71.0, 1.0)
@@ -200,6 +206,7 @@ def panel_2h(states):
     result['Is_selected_threshold'] = result['Completeness_threshold_dB'].eq(selected)
     return result
 
+
 def panel_2i(states):
     threshold = 65.0
     rows = []
@@ -229,14 +236,24 @@ def panel_2i(states):
             })
     return pd.DataFrame(rows)
 
+
 def panel_2j(states):
     rows = []
     for label in STATE_ORDER:
         point, d_early, delta, pre, post = descriptor(states[label])
-        rows.append({'Filter_state': label, 'Change_point_u': point, 'D_early': d_early, 'Delta_P_RA': delta, 'Pre_window_events': len(pre), 'Post_window_events': len(post)})
+        rows.append({
+            'Filter_state': label,
+            'Change_point_u': point,
+            'D_early': d_early,
+            'Delta_P_RA': delta,
+            'P_post_gt_pre': (delta + 1.0) / 2.0,
+            'Pre_window_events': len(pre),
+            'Post_window_events': len(post),
+        })
     return pd.DataFrame(rows)
 
-def panel_2k(data_path):
+
+def panel_2k(data_path: Path):
     counts = pd.read_excel(data_path, sheet_name='PU_State_Counts')
     samples = pd.read_excel(data_path, sheet_name='PU_Descriptor_Subsamples')
     counts['Filter_state'] = counts['Filter_state'].replace({'Raw': 'RAW'})
@@ -251,21 +268,88 @@ def panel_2k(data_path):
         stable = stability(descriptor_values)
         q_filter = float((purity * retention * stable) ** (1.0 / 3.0))
         sd = np.std(descriptor_values, axis=0, ddof=0)
-        rows.append({'Filter_state': label, 'Removed_events_pct': count['Removed_events_pct'], 'Retained_events': int(count['Retained_events']), 'Qualified_events': int(count['AE_candidate_events']), 'Signal_purity': purity, 'Signal_retention': retention, 'Descriptor_stability': stable, 'Q_filter': q_filter, 'SD_u_star': sd[0], 'SD_D_early': sd[1], 'SD_Delta_P_RA': sd[2]})
+        rows.append({
+            'Filter_state': label,
+            'Removed_events_pct': count['Removed_events_pct'],
+            'Retained_events': int(count['Retained_events']),
+            'Qualified_events': int(count['AE_candidate_events']),
+            'Signal_purity': purity,
+            'Signal_retention': retention,
+            'Descriptor_stability': stable,
+            'Q_filter': q_filter,
+            'SD_u_star': sd[0],
+            'SD_D_early': sd[1],
+            'SD_Delta_P_RA': sd[2],
+        })
     return pd.DataFrame(rows)
 
-def calculate_panel(panel, data_path):
+
+def panel_s3(states):
+    rows = []
+    for label in STATE_ORDER:
+        point, _, delta, pre, post = descriptor(states[label])
+        rows.append({
+            'Filter_state': label,
+            'Change_point_u': point,
+            'Delta_P_RA': delta,
+            'P_post_gt_pre': (delta + 1.0) / 2.0,
+            'Pre_median_RA': float(np.median(pre)),
+            'Post_median_RA': float(np.median(post)),
+            'n_pre': int(len(pre)),
+            'n_post': int(len(post)),
+        })
+    return pd.DataFrame(rows)
+
+
+def panel_s5(data_path: Path):
+    counts = pd.read_excel(data_path, sheet_name='PU_State_Counts')
+    samples = pd.read_excel(data_path, sheet_name='PU_Descriptor_Subsamples')
+    counts['Filter_state'] = counts['Filter_state'].replace({'Raw': 'RAW'})
+    raw_candidates = float(counts.loc[counts['Filter_state'].eq('RAW'), 'AE_candidate_events'].iloc[0])
+    rows = []
+    for mult in np.round(np.arange(0.5, 2.01, 0.1), 2):
+        for label in STATE_ORDER:
+            count = counts.loc[counts['Filter_state'].eq(label)].iloc[0]
+            block = samples.loc[samples['Filter_state'].eq('Raw' if label == 'RAW' else label)]
+            descriptor_values = block[['Change_point_u', 'D_early', 'Delta_P_RA']].to_numpy(float)
+            purity = float(count['AE_candidate_events'] / count['Retained_events'])
+            retention = float(count['AE_candidate_events'] / raw_candidates)
+            stable = stability(descriptor_values, multiplier=mult)
+            q_filter = float((purity * retention * stable) ** (1.0 / 3.0))
+            rows.append({
+                'Scale_multiplier': float(mult),
+                'Filter_state': label,
+                'Candidate_purity': purity,
+                'Candidate_retention': retention,
+                'Descriptor_stability': stable,
+                'Q_filter': q_filter,
+            })
+    return pd.DataFrame(rows)
+
+
+def calculate_panel(panel: str, data_path: Path) -> pd.DataFrame:
     if panel == '2k':
         return panel_2k(data_path)
+    if panel == 'S5':
+        return panel_s5(data_path)
     states = load_states(data_path)
-    functions = {'2e': panel_2e, '2f': panel_2f, '2g': panel_2g, '2h': panel_2h, '2i': panel_2i, '2j': panel_2j}
+    functions = {
+        '2e': panel_2e,
+        '2f': panel_2f,
+        '2g': panel_2g,
+        '2h': panel_2h,
+        '2i': panel_2i,
+        '2j': panel_2j,
+        'S3': panel_s3,
+    }
     return functions[panel](states)
 
+
 def main():
-    parser = argparse.ArgumentParser(description='Export a main-text AE filtering and damage-descriptor calculation table.')
-    parser.add_argument('--data', type=Path, default=DEFAULT_DATA, help='Input workbook (default: repository data/Supplementary_Data.xlsx).')
-    parser.add_argument('--panel', choices=['2e', '2f', '2g', '2h', '2i', '2j', '2k'], required=True)
-    parser.add_argument('--output', type=Path, help='Output .csv or .xlsx file (default: repository results/<module>_<panel>.csv).')
+    parser = argparse.ArgumentParser(description='Export AE filtering and damage-descriptor analysis tables (Fig. 2 and Supplementary Figs. 3, 5).')
+    parser.add_argument('--data', type=Path, default=DEFAULT_DATA, help='Input workbook (default: Data/Supplementary_Data.xlsx).')
+    parser.add_argument('--panel', choices=['2e', '2f', '2g', '2h', '2i', '2j', '2k', 'S3', 'S5'], required=True)
+    parser.add_argument('--output', type=Path, help='Output .csv or .xlsx file.')
     args = parser.parse_args()
     if not args.data.is_file():
         parser.error(f'Input workbook not found: {args.data}')
@@ -280,6 +364,7 @@ def main():
     else:
         result.to_csv(args.output, index=False)
     print(f'{args.panel}: {len(result)} rows -> {args.output}')
+
 
 if __name__ == '__main__':
     main()
