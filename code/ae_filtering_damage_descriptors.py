@@ -1,4 +1,4 @@
-"""AE event filtering, amplitude b-value analysis, and damage-trajectory descriptor extraction (Fig. 2 and Supplementary Figs. 3, 5)."""
+"""Filter-state quality assessment, amplitude b-value analysis, and damage-trajectory descriptor extraction on representative AE event sequences (Fig. 2 and Supplementary Figs. 3, 5)."""
 
 from __future__ import annotations
 import argparse
@@ -32,7 +32,17 @@ def load_states(data_path: Path) -> dict[str, pd.DataFrame]:
     return {name: pd.read_excel(data_path, sheet_name=sheet) for name, sheet in STATE_SHEETS.items()}
 
 
-def segmented_fit(energy: np.ndarray):
+def segmented_fit(
+    energy: np.ndarray,
+    candidate_min: float = 0.30,
+    candidate_max: float = 0.70,
+    candidate_step: float = 0.005,
+):
+    """Fit a continuous two-segment cumulative-energy trajectory and select u* by minimum BIC.
+
+    Specimen-level descriptor extraction scans the interior [0.15, 0.85] interval (step 0.01);
+    the default [0.30, 0.70] grid (step 0.005) reproduces the fine BIC profile for Fig. 2e.
+    """
     energy = np.asarray(energy, dtype=float)
     u_full = normalized_order(energy.size)
     cumulative = np.cumsum(energy) / energy.sum()
@@ -43,7 +53,7 @@ def segmented_fit(energy: np.ndarray):
     y = cumulative[eligible]
     rows = []
     best = None
-    for point in np.round(np.arange(0.3, 0.701, 0.005), 3):
+    for point in np.round(np.arange(candidate_min, candidate_max + 0.2 * candidate_step, candidate_step), 4):
         design = np.column_stack((np.ones_like(u), u, np.maximum(0.0, u - point)))
         coefficients = np.linalg.lstsq(design, y, rcond=None)[0]
         residual = y - design @ coefficients
